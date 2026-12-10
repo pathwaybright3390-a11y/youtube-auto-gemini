@@ -1,4 +1,4 @@
-
+Python
 """
 topic_brain.py
 
@@ -7,47 +7,33 @@ Cosmic Curious V2 topic discovery engine.
 Pipeline:
     candidate generation -> duplicate filtering -> scoring -> winner
 
-Designed to fail safely so the existing pipeline can continue working.
-
-V2 improvements:
-- Stronger novelty / overused-topic penalty
-- Explicit anti-clickbait and anti-fake-science rules
-- Rewards topics with a clear scientific reveal
-- Rewards strong visual potential
-- Rewards "one surprising question -> one satisfying answer"
-- Penalizes topics that are merely broad facts
-- Strong scientific accuracy gate
-- Penalizes outdated or superseded scientific claims
-- Penalizes topics whose hook depends on a misleading premise
-
-DeepSeek text calls are routed through the centralized FreeInference client
-so the project consistently uses the current Chat.send_message()
-flow instead of direct client.models.generate_content().
+Uses the centralized FreeInference client and fails safely so the
+existing topic pipeline can continue when AI generation is unavailable.
 """
 
 import json
-import os
 import re
 from pathlib import Path
 
-from src.freeinference_client import generate, is_available
+from src.freeinference_client import generate, is_available, TEXT_MODEL
 
-from src.freeinference_client import TEXT_MODEL
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE_DIR = ROOT / "state"
 
 
 def _text_model_available():
-    """Return True when the configured text provider has an API key."""
+    """Return True when the configured text provider is available."""
     return is_available()
 
 
 def _clean_lines(text):
+    """Remove numbering, bullets, quotes, and empty lines."""
     lines = []
 
-    for line in text.splitlines():
-        line = re.sub(r"^[\d\.\-\)\s]+", "", line).strip()
+    for line in (text or "").splitlines():
+        line = re.sub(r"^\s*(?:\d+[\.\)\-]\s*|[-*•]\s*)", "", line)
+        line = line.strip().strip('"').strip("'").strip()
 
         if line:
             lines.append(line)
@@ -55,631 +41,433 @@ def _clean_lines(text):
     return lines
 
 
+def _config_value(config, key, default):
+    """Safely read a configuration value."""
+    if not isinstance(config, dict):
+        return default
+
+    value = config.get(key, default)
+
+    if value is None:
+        return default
+
+    return str(value)
+
+
+def _extract_json(text):
+    """Extract JSON from a model response, including fenced responses."""
+    if not isinstance(text, str):
+        raise ValueError("Model response was not text")
+
+    cleaned = re.sub(r"^\s*```(?:json)?\s*", "", text.strip(), flags=re.I)
+    cleaned = re.sub(r"\s*```\s*$", "", cleaned)
+
+    start_array = cleaned.find("[")
+    start_object = cleaned.find("{")
+    starts = [p for p in (start_array, start_object) if p >= 0]
+
+    if not starts:
+        raise ValueError("No JSON found in model response")
+
+    start = min(starts)
+    end = max(cleaned.rfind("]"), cleaned.rfind("}"))
+
+    if end < start:
+        raise ValueError("Incomplete JSON in model response")
+
+    return json.loads(cleaned[start:end + 1])
+
+
+def _topic_text(item):
+    """Normalize a topic item into text."""
+    if isinstance(item, str):
+        return item.strip()
+
+    if isinstance(item, dict):
+        return str(item.get("topic", "")).strip()
+
+    return ""
+
+
+def _unique_topics(topics):
+    """Remove duplicate topic strings while preserving order."""
+    result = []
+    seen = set()
+
+    for item in topics:
+        topic = _topic_text(item)
+        key = re.sub(r"\W+", " ", topic.casefold()).strip()
+
+        if topic and key and key not in seen:
+            seen.add(key)
+            result.append(topic)
+
+    return result
+
+
 def generate_candidates(config, existing_topics, count=30):
     """
-    Generate a large batch of high-quality potential topics.
+    Generate original video topic candidates for the configured niche.
     """
-
     if not _text_model_available():
         raise RuntimeError("Configured AI API key is not set")
 
+    niche = _config_value(config, "niche", "general knowledge")
+    display_name = _config_value(config, "display_name", "YouTube Channel")
+    tone = _config_value(config, "tone", "curious and informative")
+
     existing = "\n".join(
-        f"- {topic}"
-        for topic in existing_topics[-150:]
+        f"- {_topic_text(topic)}"
+        for topic in (existing_topics or [])[-150:]
+        if _topic_text(topic)
     )
 
     prompt = f"""
-You are the head topic researcher for a high-retention faceless YouTube
-channel called "{config['display_name']}".
+You are the head topic researcher for "{display_name}".
 
-NICHE:
-{config['niche']}
+CHANNEL NICHE:
+{niche}
 
 CHANNEL STYLE:
-{config['tone']}
+{tone}
 
-MISSION:
+Generate exactly {count} original YouTube video topics for this channel.
 
-Generate {count} ORIGINAL video topics that could realistically become
-high-performing science/space Shorts.
+Every topic MUST fit the configured niche. Do not assume the channel is
+about space, animals, wildlife, or another subject unless that subject
+is explicitly part of the configured niche.
 
-We are NOT looking for ordinary "science facts".
+TOPIC REQUIREMENTS:
 
-Each topic should create this reaction:
-
-"Wait... seriously? I need to know why."
-
-CORE REQUIREMENTS:
-
-1. Strong curiosity gap
-2. One clear scientific question or phenomenon
-3. A surprising but scientifically defensible answer
-4. Strong visual storytelling potential
-5. Understandable to a normal viewer
-6. Enough substance for a 30-60 second Short
-7. Potential to expand into a long-form video
-8. Prefer topics that viewers probably have NOT already seen repeatedly
-9. Prefer specific phenomena over broad categories
-10. The answer should be more interesting than the wording of the question
-
-HIGH-VALUE TOPIC PATTERNS:
-
-- Something strange that actually happens in space
-- A physical effect with an unintuitive consequence
-- An extreme cosmic environment
-- A surprising property of a planet, star, moon, black hole, or neutron star
-- A real scientific discovery that sounds impossible
-- A "what would happen if..." scenario where physics gives a genuinely
-  surprising answer
-- Something visible or explainable through compelling animation/stock footage
-- A familiar concept behaving strangely under extreme conditions
+1. Create a strong curiosity gap.
+2. Focus on one clear question, event, discovery, or phenomenon.
+3. Offer a surprising but factually defensible answer.
+4. Have strong visual storytelling potential relevant to the niche.
+5. Be understandable to an ordinary viewer.
+6. Be suitable for a 30-60 second Short.
+7. Have potential to expand into a long-form video.
+8. Prefer specific subjects over broad categories.
+9. Prefer fresh ideas over heavily repeated topics.
+10. Make the actual answer as interesting as the hook.
 
 PRIORITIZE:
 
-astronomy
-black holes
-neutron stars
-strange planets
-stellar evolution
-extreme physics
-time
-gravity
-relativity
-space exploration
-cosmology
-unusual planetary behavior
-unknown cosmic objects
-weird cosmic environments
-real scientific discoveries
+- Unusual real-world phenomena within the configured niche.
+- Surprising discoveries and explanations.
+- Unexpected consequences.
+- Unusual properties, behaviors, or events.
+- Interesting comparisons and transformations.
+- Questions with a clear, satisfying answer.
+- Subjects that can be shown through relevant visuals.
 
-IMPORTANT SCIENTIFIC ACCURACY RULE:
+ACCURACY:
 
-The topic itself must remain scientifically defensible even before the
-script is written.
-
-Do NOT create a topic whose entire hook depends on an exaggerated,
-outdated, disputed, misunderstood, or scientifically misleading claim.
-
-If a famous science claim has been revised by later observations, prefer
-the modern understanding rather than the older sensational version.
-
-For example, do NOT build a topic around an extreme dark-matter claim if
-later measurements substantially changed that interpretation.
-
-Prefer:
-
-"Why this galaxy once looked like it was almost entirely dark matter"
-
-over:
-
-"The galaxy that is almost entirely dark matter"
-
-when the latter presents an old or disputed measurement as established fact.
-
-IMPORTANT EDITORIAL RULE:
-
-DO NOT choose a topic merely because it sounds dramatic.
-
-Scientific accuracy comes first.
-
-If a claim would require unsupported speculation, reject it.
+- Do not invent facts or discoveries.
+- Do not present speculation as established fact.
+- Do not present outdated claims as current.
+- Do not present disputed interpretations as settled facts.
+- Do not exaggerate a phenomenon.
+- Do not use a misleading premise.
+- Prefer modern, evidence-based explanations.
 
 ANTI-CLICKBAIT:
 
-Avoid titles that promise something the science cannot actually deliver.
-
-Do NOT use fake mystery wording such as:
-
-"Scientists are terrified..."
-"This changes everything..."
-"What NASA doesn't want you to know..."
-"Scientists can't explain..."
-"The universe is hiding..."
-"Nobody knows..."
-"Shocking discovery..."
-
-unless that statement is literally scientifically defensible.
+Avoid phrases such as "Scientists are terrified", "This changes
+everything", "What they don't want you to know", "Nobody knows", and
+"Shocking discovery" unless the statement is genuinely supported.
 
 AVOID:
 
-generic "what is X" topics
-basic school-level facts
-overused black-hole explanations
-overused planet facts
-listicles
-"10 facts about..."
-celebrity science
-generic NASA news
-obvious clickbait
-fake science
-unsupported speculation
-topics with no clear answer
-topics that need a huge amount of context before becoming interesting
-topics that are primarily philosophical rather than scientific
-topics whose interesting claim depends on outdated measurements
-topics whose title makes a disputed scientific interpretation sound certain
-topics where the premise is technically possible but extremely misleading
+- Generic educational questions.
+- Basic facts everyone already knows.
+- Listicles such as "10 facts about..."
+- Repeated or overused topics.
+- Unsupported speculation.
+- Topics with no clear answer.
+- Topics requiring excessive background explanation.
+- Topics outside the configured niche.
+- Titles more interesting than the actual subject.
 
-BAD:
-
-What is a black hole?
-What is gravity?
-10 facts about space
-Interesting facts about planets
-What is the solar system?
-What is a neutron star?
-
-MISLEADING:
-
-The Galaxy Made Almost Entirely of Dark Matter
-The Planet That Shouldn't Exist
-Scientists Have No Idea What This Object Is
-A Black Hole Will Destroy Earth Tomorrow
-
-BETTER:
-
-Why a galaxy once appeared to be almost entirely dark matter
-Why some planets can survive in places where they shouldn't
-Why this strange cosmic object fooled astronomers
-What would actually happen if a black hole passed near Earth
-
-EDITORIAL QUALITY TEST:
-
-Before outputting a topic, mentally ask:
-
-"Would someone who already watches science Shorts stop scrolling for this?"
-
-Then ask:
-
-"Can I explain the answer using established science without needing
-major caveats that destroy the hook?"
-
-If the answer to either question is no, reject the topic.
-
-ALREADY COVERED:
-
+ALREADY COVERED TOPICS:
 {existing}
 
-GOOD STYLE EXAMPLES:
+FINAL TEST:
 
-Why the sky is dark at night even though there are trillions of stars
-What would happen if you fell into a black hole
-Why Venus spins backwards compared with most planets
-The star that's so big it would swallow Saturn's orbit
-Why Mercury has ice despite temperatures hot enough to melt lead
+For each idea, ask:
+1. Would a viewer interested in this niche stop scrolling?
+2. Can the answer be explained accurately?
+3. Can the subject be shown through useful visuals?
+4. Is the topic specific enough for a focused video?
 
-Generate exactly {count} ideas.
-
-Each must be:
-
-- ORIGINAL
-- specific
-- scientifically defensible
-- visually explainable
-- curiosity-driven
-- based on modern scientific understanding
-
-Return ONLY one topic per line.
-
-No numbering.
-No explanations.
-No markdown.
-No quotes.
+Return exactly {count} ideas, one topic per line.
+No numbering, explanations, markdown, or quotation marks.
 """
 
-    text = generate(
+    response = generate(
         prompt,
         model=TEXT_MODEL,
-        max_output_tokens=2000,
+        max_output_tokens=max(2000, count * 80),
     )
 
-    return _clean_lines(text)
+    candidates = _clean_lines(response)
+    candidates = _unique_topics(candidates)
+
+    return candidates[:count]
 
 
 def score_candidates(config, candidates):
     """
-    Score candidates using a stronger editorial model.
+    Score candidates with a consistent editorial rubric.
 
-    Scores:
-        Novelty
-        Curiosity
-        Science
-        Visual
-        Shorts
-        Longform
-        Accuracy
-        Specificity
+    Score dimensions are 1-10:
+        novelty, curiosity, science, visual, shorts, longform,
+        accuracy, specificity.
 
-    The final score remains normalized to 100.
+    The weighted total is normalized to 100.
     """
-
     if not _text_model_available():
         raise RuntimeError("Configured AI API key is not set")
 
+    candidates = _unique_topics(candidates or [])
+
+    if not candidates:
+        return []
+
+    niche = _config_value(config, "niche", "general knowledge")
+    display_name = _config_value(config, "display_name", "YouTube Channel")
+
     topics = "\n".join(
-        f"{i+1}. {topic}"
-        for i, topic in enumerate(candidates)
+        f"{index + 1}. {topic}"
+        for index, topic in enumerate(candidates)
     )
 
     prompt = f"""
-You are the senior editorial director of "{config['display_name']}".
+You are the senior editorial director of "{display_name}".
 
-Your job is to select the ONE animal/wildlife topic most likely to produce
-a high-retention YouTube Short WITHOUT sacrificing scientific accuracy.
+CHANNEL NICHE:
+{niche}
 
-Evaluate every candidate carefully.
+Evaluate the following candidate topics for this niche. Do not assume
+the channel is specifically about animals, wildlife, space, or any
+other subject unless the configured niche says so.
 
-Score each dimension from 1-10:
-
-NOVELTY
-How uncommon and fresh is the idea?
-
-CURIOSITY
-How strongly does the title make someone need the answer?
-
-SCIENCE
-How scientifically meaningful and interesting is the phenomenon?
-
-VISUAL
-Can this be shown using compelling space imagery, animation, diagrams,
-or stock footage?
-
-SHORTS
-Can the concept be explained clearly and powerfully in 30-60 seconds?
-
-LONGFORM
-Could the topic later become a strong 5-10 minute video?
-
-ACCURACY
-How safely can the topic be explained without misleading viewers?
-
-SPECIFICITY
-Does the topic describe one concrete phenomenon rather than a broad
-educational category?
-
-WEIGHTING:
-
-Novelty       18%
-Curiosity     22%
-Science       14%
-Visual        14%
-Shorts        12%
-Longform       7%
-Accuracy       8%
-Specificity    5%
-
-TOTAL must be calculated from these weights and normalized to 100.
-
-==================================================
-CRITICAL SCIENTIFIC ACCURACY RULE
-==================================================
-
-A topic MUST NOT receive a high score simply because its wording is
-dramatic.
-
-Before scoring the other dimensions, mentally fact-check the premise.
-
-Ask:
-
-1. Is the central claim consistent with modern scientific understanding?
-2. Is it based on established evidence rather than speculation?
-3. Could the topic title cause an ordinary viewer to believe something
-   scientifically false?
-4. Is the claim outdated, superseded, disputed, or dependent on an
-   early measurement that was later revised?
-5. Would the final script need so many caveats that the original hook
-   becomes misleading?
-
-If the answer raises serious concerns, reduce ACCURACY substantially.
-
-A topic with an exciting hook but a scientifically misleading premise
-should lose to a slightly less dramatic topic with a rock-solid premise.
-
-==================================================
-NO OUTDATED SCIENCE
-==================================================
-
-Do NOT reward topics built around famous scientific claims that have
-since been substantially revised.
-
-For example:
-
-If early observations suggested an object had an extreme property but
-later observations showed that the original interpretation was wrong,
-do NOT score the sensational interpretation as if it were established
-fact.
-
-Instead, a revised version can be valuable if the real story is:
-
-"Why astronomers once thought X — and what better measurements revealed."
-
-This kind of topic can actually receive a NOVELTY bonus because it
-contains a surprising scientific reversal.
-
-==================================================
-NO MISLEADING PREMISES
-==================================================
-
-Penalize topics where:
-
-- the title exaggerates the actual phenomenon
-- a possibility is presented as certainty
-- a theoretical scenario is presented as an observed fact
-- an outdated measurement is treated as current
-- a disputed interpretation is treated as settled
-- the dramatic wording is stronger than the underlying science
-- the viewer would likely leave with the wrong scientific understanding
-
-IMPORTANT:
-
-Do NOT reject a topic merely because it involves a hypothetical
-scenario.
-
-Hypothetical topics are allowed when the scenario follows established
-physics and the answer can be explained accurately.
-
-For example:
-
-"What would happen if a rogue planet entered our Solar System?"
-
-can be excellent.
-
-But:
-
-"A rogue planet WILL destroy Earth"
-
-should be heavily penalized unless there is actual evidence supporting
-that claim.
-
-==================================================
-CURIOSITY VS ACCURACY
-==================================================
-
-Curiosity is valuable, but accuracy is a hard constraint.
-
-Never compensate for poor scientific accuracy with high curiosity.
-
-A topic scoring:
-
-Curiosity = 10
-Accuracy = 4
-
-should generally lose to a topic scoring:
-
-Curiosity = 8
-Accuracy = 9
-
-when the first topic's hook depends on misleading science.
-
-==================================================
-ANTI-CLICKBAIT
-==================================================
-
-Do NOT reward:
-
-"Scientists are terrified..."
-"This changes everything..."
-"NASA doesn't want you to know..."
-"Scientists can't explain..."
-"Nobody knows..."
-"The universe is hiding..."
-"Shocking discovery..."
-
-unless the statement is literally and defensibly true.
-
-==================================================
-BONUS FOR SCIENTIFIC REVERSALS
-==================================================
-
-Give a NOVELTY and CURIOSITY bonus to topics where:
-
-- scientists initially believed one thing
-- better observations revealed something different
-- the correction itself is scientifically interesting
-
-These topics are especially valuable because they provide a natural
-story structure:
-
-INITIAL BELIEF -> SURPRISE -> BETTER EVIDENCE -> NEW UNDERSTANDING
-
-==================================================
-BONUS FOR ONE CLEAN REVEAL
-==================================================
-
-Favor topics that can be structured as:
-
-HOOK
-    ↓
-QUESTION
-    ↓
-BUILD CURIOSITY
-    ↓
-SCIENTIFIC REVEAL
-    ↓
-SURPRISING CONSEQUENCE
-
-Avoid topics that require five unrelated concepts before the viewer
-understands the interesting part.
-
-==================================================
-VISUAL STORY RULE
-==================================================
-
-Prefer topics where the visuals can meaningfully evolve every few
-seconds.
-
-Strong examples include:
-
-- approaching a black hole
-- a planet changing appearance
-- a star expanding or collapsing
-- gravitational effects
-- orbital changes
-- extreme planetary environments
-- cosmic collisions
-- scale comparisons
-- simulations of physical processes
-
-Do not give a high VISUAL score merely because "space footage" can be
-used in the background.
-
-The phenomenon itself should provide opportunities for visual storytelling.
-
-==================================================
-PENALTIES
-==================================================
-
-PENALIZE:
-
-- generic educational questions
-- topics already heavily covered online
-- topics where the answer is obvious
-- vague "space is amazing" concepts
-- topics dependent on speculation
-- misleading claims
-- impossible scenarios presented as established science
-- outdated scientific claims
-- disputed claims presented as fact
-- topics with weak visual possibilities
-- topics that require excessive setup
-- topics where the title is more interesting than the actual science
-
-==================================================
-FINAL EDITORIAL TEST
-==================================================
-
-Before assigning the final score, ask:
-
-"Would a science-interested viewer stop scrolling?"
-
-Then:
-
-"Would a scientifically knowledgeable viewer consider the premise
-fair and accurate?"
-
-Then:
-
-"Can the entire idea be delivered in roughly 30-60 seconds without
-misleading the audience?"
-
-Only topics that pass all three should be considered strong winners.
-
-Return ONLY valid JSON.
-
-Exact structure:
-
-[
-  {{
-    "topic": "...",
-    "novelty": 0,
-    "curiosity": 0,
-    "science": 0,
-    "visual": 0,
-    "shorts": 0,
-    "longform": 0,
-    "accuracy": 0,
-    "specificity": 0,
-    "total": 0,
-    "reason": "one short sentence"
-  }}
-]
-
-TOPICS:
-
+CANDIDATES:
 {topics}
+
+Score every candidate from 1 to 10 on these dimensions:
+
+NOVELTY:
+How fresh and uncommon is the idea?
+
+CURIOSITY:
+How strongly does the topic make viewers want the answer?
+
+SCIENCE:
+How meaningful and interesting is the factual, scientific, or
+subject-matter explanation? Judge this in the context of the niche.
+
+VISUAL:
+Can the topic be shown with compelling visuals relevant to the niche?
+
+SHORTS:
+Can it be explained clearly in 30-60 seconds?
+
+LONGFORM:
+Could it become a strong longer video?
+
+ACCURACY:
+Can it be explained without misleading viewers or inventing facts?
+
+SPECIFICITY:
+Does it describe one concrete subject rather than a broad category?
+
+WEIGHTS:
+novelty 18%
+curiosity 22%
+science 14%
+visual 14%
+shorts 12%
+longform 7%
+accuracy 8%
+specificity 5%
+
+Calculate total as the weighted average of the eight 1-10 scores,
+multiplied by 10, and round to one decimal place.
+
+ACCURACY IS A HARD CONSTRAINT:
+
+Do not give a high score to a dramatic topic whose premise is false,
+outdated, disputed, exaggerated, or unsupported.
+
+Do not present speculation as fact. Do not present an old claim as
+current if later evidence revised it. A hypothetical scenario is
+acceptable when its explanation follows established evidence.
+
+A topic with high curiosity but poor accuracy must lose to a less
+dramatic topic that can be explained reliably.
+
+VISUAL STORYTELLING:
+
+Reward topics where the subject itself provides meaningful visuals,
+such as a process, transformation, behavior, comparison, event,
+environment, or other relevant visual evidence.
+
+Do not give a high visual score merely because generic footage could
+play in the background.
+
+EDITORIAL QUALITY:
+
+Prefer one clean reveal that can be structured as:
+HOOK -> QUESTION -> BUILD CURIOSITY -> REVEAL -> CONSEQUENCE.
+
+Penalize generic facts, obvious answers, vague concepts, excessive
+setup, weak visuals, repeated topics, misleading titles, unsupported
+claims, and topics outside the configured niche.
+
+A scientific or factual reversal may receive a novelty bonus when
+better evidence genuinely changed an earlier understanding. Do not
+invent a reversal.
+
+Return ONLY valid JSON: an array of objects. Each object must contain:
+"topic", "novelty", "curiosity", "science", "visual", "shorts",
+"longform", "accuracy", "specificity", "total", and "reason".
+
+All eight dimension scores must be numbers from 1 to 10.
+"total" must be a number from 0 to 100.
+"reason" must be a short explanation.
+Do not include markdown fences or text outside the JSON array.
 """
 
-    text = generate(
+    response = generate(
         prompt,
         model=TEXT_MODEL,
-        max_output_tokens=3000,
+        max_output_tokens=max(2500, len(candidates) * 180),
     )
 
-    text = text.strip()
+    parsed = _extract_json(response)
 
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?", "", text)
-        text = re.sub(r"```$", "", text).strip()
+    if isinstance(parsed, dict):
+        parsed = parsed.get("candidates", parsed.get("results", []))
 
-    return json.loads(text)
+    if not isinstance(parsed, list):
+        raise ValueError("Scoring response must be a JSON array")
+
+    weights = {
+        "novelty": 0.18,
+        "curiosity": 0.22,
+        "science": 0.14,
+        "visual": 0.14,
+        "shorts": 0.12,
+        "longform": 0.07,
+        "accuracy": 0.08,
+        "specificity": 0.05,
+    }
+
+    scored = []
+
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+
+        topic = _topic_text(item)
+
+        if not topic:
+            continue
+
+        scores = {}
+
+        for key in weights:
+            try:
+                value = float(item.get(key, 0))
+            except (TypeError, ValueError):
+                value = 0
+
+            scores[key] = max(0.0, min(10.0, value))
+
+        calculated_total = sum(
+            scores[key] * weight
+            for key, weight in weights.items()
+        ) * 10
+
+        # Recalculate locally so the model cannot change the weighting.
+        item["topic"] = topic
+        item.update(scores)
+        item["total"] = round(calculated_total, 1)
+        item["reason"] = str(item.get("reason", "")).strip()
+
+        scored.append(item)
+
+    return scored
 
 
 def choose_winner(config, candidates):
     """
-    Score all candidates and select the highest-quality topic.
+    Select and return the highest-scoring candidate.
     """
-
     if not candidates:
         return None
 
     scored = score_candidates(config, candidates)
 
     if not scored:
-        return candidates[0]
+        return None
 
     scored.sort(
-        key=lambda item: item.get("total", 0),
+        key=lambda item: (
+            float(item.get("total", 0)),
+            float(item.get("accuracy", 0)),
+            float(item.get("curiosity", 0)),
+        ),
         reverse=True,
     )
 
-    winner = scored[0]
+    print("\nTOPIC BRAIN — TOP 5")
 
-    print("\n=== TOPIC BRAIN ===")
-
-    for item in scored[:5]:
+    for index, item in enumerate(scored[:5], start=1):
         print(
-            f"{item.get('total', 0):>5}/100  "
-            f"{item.get('topic', '')}"
+            f"{index}. {item['topic']} "
+            f"(score: {item['total']}/100)"
         )
 
-    print(
-        f"\nWINNER: {winner['topic']}"
-        f" ({winner.get('total', 0)}/100)"
-    )
+    winner = scored[0]
 
-    reason = winner.get("reason")
+    print("\nSELECTED TOPIC:")
+    print(winner["topic"])
+    print(f"Score: {winner['total']}/100")
 
-    if reason:
-        print(f"Reason: {reason}")
+    if winner.get("reason"):
+        print(f"Reason: {winner['reason']}")
 
-    return winner["topic"]
+    return winner
 
 
 def discover_topic(config, existing_topics):
     """
-    Main safe entry point.
+    Generate candidates and return the selected winning topic.
 
-    Returns:
-        topic string
-        or None if Topic Brain fails.
+    Returns None on failure so the existing topic system can take over.
     """
-
     try:
         candidates = generate_candidates(
-            config,
-            existing_topics,
+            config=config,
+            existing_topics=existing_topics or [],
             count=30,
         )
 
+        candidates = _unique_topics(candidates)
+
         if not candidates:
+            print("WARNING: Topic Brain generated no candidates.")
             return None
 
-        # Remove exact duplicates.
-        candidates = list(dict.fromkeys(candidates))
+        winner = choose_winner(config, candidates)
 
-        print(
-            f"Topic Brain: generated {len(candidates)} candidates"
-        )
-
-        return choose_winner(
-            config,
-            candidates,
-        )
+        return winner
 
     except Exception as e:
         print(
             f"WARNING: Topic Brain failed ({e}); "
-            f"falling back to existing topic system."
+            "falling back to existing topic system."
         )
 
         return None
