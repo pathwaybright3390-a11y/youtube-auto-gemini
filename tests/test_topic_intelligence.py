@@ -90,7 +90,7 @@ class TopicIntelligenceTests(unittest.TestCase):
             )
 
         self.assertEqual(len(selected), 10)
-        self.assertEqual(selected[0]["query"], "Research prompt 12")
+        self.assertEqual(selected[0]["query"], "Research prompt 10")
         self.assertEqual(selected[-1]["query"], "Research prompt 3")
         self.assertIn("Winner Hunter performance evidence", mocked.call_args.args[2])
 
