@@ -1,5 +1,4 @@
 
-Python
 
 """Multi-stage topic discovery for Cosmic Curious."""
 from __future__ import annotations
